@@ -24,6 +24,7 @@ from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 import jp_stock_analyzer as jsa
+import screener
 
 JST = ZoneInfo("Asia/Tokyo")
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
@@ -74,7 +75,36 @@ def signal_color(sig: str) -> str:
     return "#57606a"
 
 
-def build_html(reports, now: datetime, changes=None) -> str:
+def build_suggestion_html(picks, scanned: int, n_requested: int) -> str:
+    head = "<h2 style='margin-top:32px'>Gợi ý ngoài danh sách theo dõi</h2>"
+    note = (f"<p style='color:#57606a'>Quét {scanned} cổ phiếu vốn hoá lớn bằng cùng hệ thống chấm điểm; "
+            "chỉ giữ mã có điểm dài hạn &ge; 60, điểm ngắn hạn &ge; 45, đủ dữ liệu, thanh khoản ổn, "
+            "tối đa 2 mã mỗi ngành. Đây là kết quả lọc định lượng, không phải khuyến nghị mua.</p>")
+    if not picks:
+        return head + note + "<p><b>Hôm nay không có mã nào đạt đủ tiêu chí.</b></p>"
+    rows = "".join(
+        "<tr>"
+        f"<td>{html.escape(r.code)}</td><td>{html.escape(r.name[:24])}</td>"
+        f"<td>{html.escape(r.sector)}</td>"
+        f"<td align='right'>{jsa.fmt(r.long_score)}</td><td align='right'>{jsa.fmt(r.short_score)}</td>"
+        f"<td align='right'><b>{jsa.fmt(r.total_score)}</b></td></tr>"
+        f"<tr><td></td><td colspan='5' style='color:#57606a;font-size:13px'>"
+        f"{html.escape(screener.reason(r))}</td></tr>"
+        for r in picks)
+    table = ("<table cellpadding='6' cellspacing='0' style='border-collapse:collapse;width:100%;font-size:14px'>"
+             "<tr style='background:#f6f8fa;text-align:left'><th>Mã</th><th>Tên</th><th>Ngành</th>"
+             "<th align='right'>Dài hạn</th><th align='right'>Ngắn hạn</th><th align='right'>Tổng</th></tr>"
+             f"{rows}</table>")
+    details = "".join(
+        f"<h3>{html.escape(r.name)} ({html.escape(r.code)})</h3>"
+        f"<p>{html.escape(r.commentary).replace(chr(10), '<br>')}</p>"
+        + (f"<ul style='color:#57606a'>{''.join('<li>'+html.escape(x)+'</li>' for x in r.flags)}</ul>"
+           if r.flags else "")
+        for r in picks)
+    return head + note + table + details
+
+
+def build_html(reports, now: datetime, changes=None, extra_html: str = "") -> str:
     rows = []
     for r in reports:
         rows.append(
@@ -116,11 +146,16 @@ Công cụ hỗ trợ phân tích, không phải lời khuyên đầu tư.</p>
 {change_html}
 <hr style="margin:24px 0;border:none;border-top:1px solid #d0d7de">
 {''.join(details)}
+{extra_html}
 </body></html>"""
 
 
-def build_text(reports) -> str:
-    return "\n\n".join(f"[{r.code}] {r.name}: {r.signal}\n{r.commentary}" for r in reports)
+def build_text(reports, picks=None) -> str:
+    txt = "\n\n".join(f"[{r.code}] {r.name}: {r.signal}\n{r.commentary}" for r in reports)
+    if picks:
+        txt += "\n\n=== GỢI Ý NGOÀI DANH SÁCH ===\n\n" + "\n\n".join(
+            f"[{r.code}] {r.name} ({screener.reason(r)})\n{r.commentary}" for r in picks)
+    return txt
 
 
 def send_mail(subject: str, html_body: str, text_body: str):
@@ -166,11 +201,22 @@ def main():
     for r in reports:
         r.commentary = jsa.llm_comment(r)
 
+    picks, scanned = [], 0
+    n_suggest = int(os.getenv("SUGGEST_N") or 5)
+    if n_suggest > 0:
+        try:
+            picks, scanned = screener.find_candidates(exclude=codes, n=n_suggest)
+            for r in picks:
+                r.commentary = jsa.llm_comment(r)
+        except Exception as e:  # lỗi phần gợi ý không được làm hỏng mail chính
+            print(f"Không tạo được phần gợi ý: {e}", file=sys.stderr)
+    extra = build_suggestion_html(picks, scanned, n_suggest) if n_suggest > 0 and scanned else ""
+
     changes = diff_signals(reports, load_state())
     subject = f"[JP Stocks] Báo cáo sáng {now:%Y-%m-%d}"
     if changes:
         subject += f" ({len(changes)} mã đổi tín hiệu)"
-    send_mail(subject, build_html(reports, now, changes), build_text(reports))
+    send_mail(subject, build_html(reports, now, changes, extra), build_text(reports, picks))
     save_state(reports)
     print(f"Đã gửi báo cáo ({len(reports)} mã).")
 
