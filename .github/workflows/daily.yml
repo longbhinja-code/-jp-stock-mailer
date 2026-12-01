@@ -1,9 +1,11 @@
-# 8:00 JST = 23:00 UTC hôm trước => cron Chủ nhật-Thứ năm (UTC) = Thứ hai-Thứ sáu (JST)
+# Chạy sớm lúc 6:30 JST (= 21:30 UTC hôm trước) để bù độ trễ của GitHub Actions;
+# script sẽ chờ đến đúng 8:00 JST rồi mới gửi mail.
+# cron Chủ nhật-Thứ năm (UTC) = Thứ hai-Thứ sáu (JST)
 name: daily-jp-stock-report
 
 on:
   schedule:
-    - cron: "0 23 * * 0-4"
+    - cron: "30 21 * * 0-4"
   workflow_dispatch:
 
 permissions:
@@ -19,13 +21,17 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      - run: python send_daily_report.py
+      - name: Phân tích và gửi mail đúng giờ
+        timeout-minutes: 150
+        run: python send_daily_report.py
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           WATCHLIST: ${{ vars.WATCHLIST }}
+          SEND_AT: "08:00"
+          MAX_WAIT_MIN: "120"
       - name: Lưu trạng thái tín hiệu
         run: |
           git config user.name "report-bot"
