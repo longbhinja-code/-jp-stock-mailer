@@ -19,6 +19,7 @@ import json
 import os
 import smtplib
 import sys
+import time
 from datetime import datetime
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
@@ -158,6 +159,23 @@ def build_text(reports, picks=None) -> str:
     return txt
 
 
+def wait_until_send_time():
+    """Chờ đến giờ gửi (mặc định 08:00 JST). Nếu đã quá giờ thì gửi ngay.
+    Giới hạn chờ tối đa MAX_WAIT_MIN phút để không tốn quá nhiều phút chạy của Actions."""
+    send_at = os.getenv("SEND_AT") or "08:00"
+    max_wait = float(os.getenv("MAX_WAIT_MIN") or 120) * 60
+    hh, mm = (int(x) for x in send_at.split(":"))
+    now = datetime.now(JST)
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    wait = (target - now).total_seconds()
+    if wait <= 0:
+        print(f"Đã quá {send_at} JST ({now:%H:%M}), gửi ngay.")
+        return
+    wait = min(wait, max_wait)
+    print(f"Phân tích xong lúc {now:%H:%M} JST, chờ {wait/60:.1f} phút để gửi đúng {send_at} JST.")
+    time.sleep(wait)
+
+
 def send_mail(subject: str, html_body: str, text_body: str):
     user = os.environ["SMTP_USER"]
     password = os.environ["SMTP_PASSWORD"]
@@ -216,7 +234,11 @@ def main():
     subject = f"[JP Stocks] Báo cáo sáng {now:%Y-%m-%d}"
     if changes:
         subject += f" ({len(changes)} mã đổi tín hiệu)"
-    send_mail(subject, build_html(reports, now, changes, extra), build_text(reports, picks))
+    html_body = build_html(reports, now, changes, extra)
+    text_body = build_text(reports, picks)
+    if os.getenv("FORCE_SEND") != "1":
+        wait_until_send_time()
+    send_mail(subject, html_body, text_body)
     save_state(reports)
     print(f"Đã gửi báo cáo ({len(reports)} mã).")
 
