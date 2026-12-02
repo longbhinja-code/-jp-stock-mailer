@@ -216,9 +216,17 @@ class StockReport:
     technicals: dict = field(default_factory=dict)
     flags: list = field(default_factory=list)
     commentary: str = ""
+    # --- phân tích theo phiên ---
+    last_date: str = ""          # ngày của phiên giao dịch gần nhất
+    ret_1d: float = None         # % thay đổi của phiên gần nhất
+    vol_ratio: float = None      # khối lượng / trung bình 20 phiên
+    priority: float = 0.0        # mức đáng chú ý (để sắp xếp)
+    events: list = field(default_factory=list)   # [(tone, text)]
+    news: list = field(default_factory=list)     # [{title, publisher, time}]
+    prev: dict = field(default_factory=dict)     # trạng thái phiên trước (từ state.json)
 
 
-def analyze(code: str) -> StockReport:
+def analyze(code: str, with_extras: bool = True) -> StockReport:
     symbol = f"{code}.T"
     tk = yf.Ticker(symbol)
     info = tk.info or {}
@@ -244,6 +252,11 @@ def analyze(code: str) -> StockReport:
         technicals=tech,
         flags=japan_flags(info, lt["raw"], tech),
     )
+    try:  # lớp sự kiện theo phiên; lỗi ở đây không được làm hỏng phần còn lại
+        import daily_events
+        daily_events.enrich(rep, hist, tk, info, with_extras=with_extras)
+    except Exception as e:
+        print(f"[events] {code}: {e}")
     return rep
 
 
@@ -261,43 +274,68 @@ def weighted(weights: dict, scores: dict):
 # ----------------------------------------------------------------------------
 # Nhận xét bằng ngôn ngữ tự nhiên
 # ----------------------------------------------------------------------------
+def _delta(r: StockReport):
+    p = (r.prev or {}).get("total")
+    return r.total_score - p if _ok(r.total_score) and _ok(p) else None
+
+
 def rule_based_comment(r: StockReport) -> str:
     f, t = r.fundamentals, r.technicals
-    parts = [f"{r.name} ({r.code}): điểm tổng hợp {fmt(r.total_score)}/100, "
-             f"dài hạn {fmt(r.long_score)}, ngắn hạn {fmt(r.short_score)}. {r.signal}."]
-    if _ok(f.get("ROE")):
-        parts.append(f"ROE {f['ROE']:.1%}, PBR {fmt(f.get('PBR'), 2)}, PER {fmt(f.get('PER'), 1)}.")
+    parts = []
+    if r.last_date and _ok(r.ret_1d):
+        parts.append(f"Phiên {r.last_date}: {r.ret_1d:+.1%}.")
+    if r.events:
+        parts.append("Sự kiện: " + "; ".join(e[1] for e in r.events) + ".")
+    elif r.last_date:
+        parts.append("Không có biến động kỹ thuật đáng chú ý.")
+    if r.news:
+        parts.append("Tin mới: " + "; ".join(n["title"] for n in r.news[:2]) + ".")
+    d = _delta(r)
+    parts.append(f"Điểm tổng hợp {fmt(r.total_score)}/100"
+                 + (f" ({d:+.0f} so với phiên trước)" if d is not None else "")
+                 + f", dài hạn {fmt(r.long_score)}, ngắn hạn {fmt(r.short_score)}. {r.signal}.")
     if t:
         trend = "trên" if t["price"] > t["sma200"] else "dưới"
-        parts.append(f"Giá đang {trend} MA200, RSI {t['rsi14']:.0f}, "
-                     f"biến động năm {t['vol_annual']:.0%}, drawdown hiện tại {t['drawdown']:.0%}.")
+        parts.append(f"Giá đang {trend} MA200, RSI {t['rsi14']:.0f}.")
     parts.extend(f"Lưu ý: {x}." for x in r.flags)
     return " ".join(parts)
 
 
-def llm_comment(r: StockReport) -> str:
-    """Dùng Claude để diễn giải. Số liệu do code tính, LLM chỉ viết lời."""
+def llm_comment(r: StockReport, market=None) -> str:
+    """Bản tin sáng: tập trung vào điều VỪA thay đổi. Số liệu do code tính, LLM chỉ diễn giải."""
     if not os.getenv("ANTHROPIC_API_KEY"):
         return rule_based_comment(r)
     try:
         import anthropic
         client = anthropic.Anthropic()
+        d = _delta(r)
         payload = {
             "ma": r.code, "ten": r.name, "nganh": r.sector,
-            "diem_tong_hop": r.total_score, "diem_dai_han": r.long_score,
-            "diem_ngan_han": r.short_score, "diem_thanh_phan": r.sub_scores,
+            "phien_gan_nhat": r.last_date,
+            "bien_dong_1_phien": r.ret_1d,
+            "khoi_luong_so_voi_tb20": r.vol_ratio,
+            "su_kien": [{"loai": tone, "noi_dung": text} for tone, text in r.events],
+            "tin_tuc": r.news,
+            "boi_canh_thi_truong": market or [],
+            "diem": {"tong_hop": r.total_score, "dai_han": r.long_score,
+                     "ngan_han": r.short_score, "thay_doi_tong_so_voi_phien_truoc": d,
+                     "tin_hieu_truoc": (r.prev or {}).get("signal"), "tin_hieu_nay": r.signal},
             "co_ban": r.fundamentals, "ky_thuat": r.technicals,
-            "tin_hieu": r.signal, "canh_bao_dac_thu_nhat": r.flags,
+            "canh_bao_dac_thu_nhat": r.flags,
         }
         msg = client.messages.create(
             model=LLM_MODEL,
-            max_tokens=700,
+            max_tokens=600,
             system=(
-                "Bạn là chuyên viên phân tích cổ phiếu Nhật Bản. Viết nhận xét tiếng Việt, "
-                "súc tích (khoảng 150-200 từ), gồm: (1) luận điểm dài hạn, (2) góc nhìn kỹ thuật "
-                "ngắn hạn, (3) rủi ro chính, (4) điều cần theo dõi. CHỈ dùng số liệu trong JSON "
-                "được cung cấp; không bịa số liệu, không suy đoán tin tức. Nếu dữ liệu thiếu, "
-                "hãy nói rõ. Không đưa ra lời khuyên mua/bán tuyệt đối."
+                "Bạn là chuyên viên phân tích cổ phiếu Nhật Bản viết bản tin buổi sáng trước giờ "
+                "mở cửa. Viết tiếng Việt, 100-150 từ, theo thứ tự: (1) điều gì đã THAY ĐỔI ở phiên "
+                "gần nhất (dựa trên su_kien, bien_dong_1_phien, tin_tuc); (2) điều đó tác động thế "
+                "nào tới luận điểm dài hạn và góc nhìn ngắn hạn; (3) điều cần theo dõi trong phiên "
+                "hôm nay, gắn với boi_canh_thi_truong (chỉ nhắc tỷ giá nếu cổ phiếu thiên xuất khẩu "
+                "và USD/JPY biến động rõ). CHỈ dùng dữ liệu trong JSON; không bịa số liệu. Không khẳng "
+                "định nguyên nhân của biến động nếu tin tức không nêu rõ, hãy nói 'chưa rõ nguyên "
+                "nhân'. Nếu su_kien và tin_tuc đều trống, chỉ viết 1-2 câu rằng không có thay đổi "
+                "đáng kể và đừng nhắc lại các chỉ số cơ bản. Không đưa ra khuyến nghị mua/bán tuyệt đối."
             ),
             messages=[{"role": "user",
                        "content": json.dumps(payload, ensure_ascii=False, default=str)}],

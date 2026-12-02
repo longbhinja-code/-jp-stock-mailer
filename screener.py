@@ -13,6 +13,7 @@ Tuỳ chỉnh rổ quét:
 import os
 import time
 
+import daily_events
 import jp_stock_analyzer as jsa
 
 # Rổ mặc định: các cổ phiếu vốn hoá lớn, thanh khoản cao (gần với Nikkei 225 / TOPIX Core).
@@ -43,6 +44,13 @@ def load_universe() -> list:
     return DEFAULT_UNIVERSE
 
 
+def rank_key(r) -> float:
+    """Điểm tổng hợp + cộng/trừ nhẹ theo sự kiện mới của phiên (để danh sách thay đổi theo ngày)."""
+    pos = sum(1 for tone, _ in r.events if tone == "pos")
+    neg = sum(1 for tone, _ in r.events if tone == "neg")
+    return r.total_score + 2 * min(pos, 3) - 2 * min(neg, 3)
+
+
 def find_candidates(exclude, n=5, max_per_sector=2, min_long=60.0, min_short=45.0,
                     pause=0.4):
     """Trả về (danh sách StockReport được gợi ý, số mã đã quét thành công)."""
@@ -52,7 +60,7 @@ def find_candidates(exclude, n=5, max_per_sector=2, min_long=60.0, min_short=45.
         if code in exclude:
             continue
         try:
-            r = jsa.analyze(code)
+            r = jsa.analyze(code, with_extras=False)
         except Exception as e:
             print(f"[screener] bỏ qua {code}: {e}")
             continue
@@ -71,7 +79,7 @@ def find_candidates(exclude, n=5, max_per_sector=2, min_long=60.0, min_short=45.
         return r.long_score >= min_long and r.short_score >= min_short
 
     qualified = sorted((r for r in scanned if eligible(r)),
-                       key=lambda r: r.total_score, reverse=True)
+                       key=rank_key, reverse=True)
     picks, per_sector = [], {}
     for r in qualified:
         if per_sector.get(r.sector, 0) >= max_per_sector:  # đa dạng hoá ngành
@@ -80,6 +88,8 @@ def find_candidates(exclude, n=5, max_per_sector=2, min_long=60.0, min_short=45.
         per_sector[r.sector] = per_sector.get(r.sector, 0) + 1
         if len(picks) >= n:
             break
+    for r in picks:           # chỉ lấy tin/lịch công bố cho mã được chọn
+        daily_events.add_extras(r)
     return picks, len(scanned)
 
 
