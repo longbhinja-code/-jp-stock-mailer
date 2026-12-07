@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # để lưu state.json (tín hiệu hôm qua) vào repo
+  contents: write   # để lưu state.json và predictions.json vào repo
 
 jobs:
   report:
@@ -32,9 +32,11 @@ jobs:
           WATCHLIST: ${{ vars.WATCHLIST }}
           SEND_AT: "08:00"
           MAX_WAIT_MIN: "120"
+          DEEP_DIVE_CODE: "6976"
       - name: Lưu trạng thái tín hiệu
         run: |
           git config user.name "report-bot"
           git config user.email "report-bot@users.noreply.github.com"
           git add state.json || true
+          git add predictions.json || true
           git diff --staged --quiet || (git commit -m "update state" && git push)
