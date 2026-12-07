@@ -4,3 +4,4 @@ numpy
 tabulate
 jpholiday
 anthropic
+matplotlib

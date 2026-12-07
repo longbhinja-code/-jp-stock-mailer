@@ -9,22 +9,23 @@ Biến môi trường:
     MAX_DETAIL      số mã biến động tối đa được viết nhận xét chi tiết (mặc định 8)
     SEND_AT         giờ gửi theo JST (mặc định 08:00); MAX_WAIT_MIN: chờ tối đa (mặc định 120)
     ANTHROPIC_API_KEY  (tuỳ chọn) bật nhận xét bằng Claude
+    DEEP_DIVE       =0 để tắt email phân tích chuyên sâu (mặc định bật)
+    DEEP_DIVE_CODE  mã phân tích chuyên sâu (mặc định 6976); DEEP_PEERS: mã đối chứng, vd 6981,6762
     FORCE_SEND=1    gửi ngay, kể cả ngày nghỉ (dùng khi thử nghiệm)
 """
 
 import html
 import json
 import os
-import smtplib
 import sys
-import time
 from datetime import datetime
-from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 import daily_events
+import deep_dive
 import jp_stock_analyzer as jsa
 import screener
+from mailer import send_mail, wait_until_send_time
 
 JST = ZoneInfo("Asia/Tokyo")
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
@@ -220,41 +221,6 @@ def build_text(reports, market, movers, picks) -> str:
 
 
 # ----------------------------------------------------------------------------
-# Gửi mail
-# ----------------------------------------------------------------------------
-def wait_until_send_time():
-    send_at = os.getenv("SEND_AT") or "08:00"
-    max_wait = float(os.getenv("MAX_WAIT_MIN") or 120) * 60
-    hh, mm = (int(x) for x in send_at.split(":"))
-    now = datetime.now(JST)
-    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    wait = (target - now).total_seconds()
-    if wait <= 0:
-        print(f"Đã quá {send_at} JST ({now:%H:%M}), gửi ngay.")
-        return
-    wait = min(wait, max_wait)
-    print(f"Phân tích xong lúc {now:%H:%M} JST, chờ {wait/60:.1f} phút để gửi đúng {send_at} JST.")
-    time.sleep(wait)
-
-
-def send_mail(subject: str, html_body: str, text_body: str):
-    user = os.environ["SMTP_USER"]
-    password = os.environ["SMTP_PASSWORD"]
-    recipients = [x.strip() for x in os.environ["MAIL_TO"].split(",") if x.strip()]
-    host = os.getenv("SMTP_HOST", "smtp.gmail.com")
-    port = int(os.getenv("SMTP_PORT", "465"))
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = user
-    msg["To"] = ", ".join(recipients)
-    msg.set_content(text_body)
-    msg.add_alternative(html_body, subtype="html")
-    with smtplib.SMTP_SSL(host, port, timeout=30) as smtp:
-        smtp.login(user, password)
-        smtp.send_message(msg)
-
-
-# ----------------------------------------------------------------------------
 def main():
     now = datetime.now(JST)
     if not is_market_day(now) and os.getenv("FORCE_SEND") != "1":
@@ -310,10 +276,24 @@ def main():
 
     html_body = build_html(reports, now, market, movers, quiet, changes, extra)
     text_body = build_text(reports, market, movers, picks)
+    deep = None
+    if os.getenv("DEEP_DIVE", "1") != "0":
+        try:
+            deep = deep_dive.build_email(os.getenv("DEEP_DIVE_CODE") or "6976", market=market, now=now)
+        except Exception as e:  # lỗi ở đây không được làm mất bản tin chính
+            print(f"Không tạo được bản phân tích chuyên sâu: {e}", file=sys.stderr)
+
     if os.getenv("FORCE_SEND") != "1":
         wait_until_send_time()
     send_mail(subject, html_body, text_body)
     save_state(reports)
+    if deep:
+        try:
+            send_mail(deep["subject"], deep["html"], deep["text"], deep["images"])
+            deep["on_sent"]()
+            print("Đã gửi bản phân tích chuyên sâu.")
+        except Exception as e:
+            print(f"Gửi bản chuyên sâu thất bại: {e}", file=sys.stderr)
     print(f"Đã gửi bản tin ({len(reports)} mã theo dõi, {len(movers)} biến động, {len(picks)} gợi ý).")
 
 
